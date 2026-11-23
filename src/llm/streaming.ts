@@ -23,3 +23,26 @@ export async function streamClaude(propmt: string, systemPropmt?: string): Promi
     process.stdout.write("\n");
     return fullResponse;
 }
+
+export async function streamClaudeWithCallback(
+    prompt: string,
+    onChunk: (textChunk: string) => void,
+    systemPrompt?: string,
+): Promise<string> {
+    let fullResponse = "";
+
+    const responseStream = client.messages.stream({
+        model: config.anthropicModel,
+        max_tokens: 1024,
+        ...(systemPrompt && { system: systemPrompt }),
+        messages: [{ role: "user", content: prompt }],
+    });
+
+    responseStream.on("text", (textChunk) => {
+        onChunk(textChunk);
+        fullResponse += textChunk;
+    });
+
+    await responseStream.finalMessage();
+    return fullResponse;
+}
