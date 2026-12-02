@@ -6,6 +6,8 @@ import config from '../config.js';
 import { resetStore } from '../rag/retriever.js';
 import { DevAssistantAgent } from '../agent/agent.js';
 import { ALL_TOOL_DEFINITIONS } from '../agent/tool-registry.js';
+import { checkGuardRails, createRateLimiter } from '../security/guardrails.js';
+import { calculateCost } from '../utils/cost-calculator.js';
 
 async function ingestDocs(docsPath: string): Promise<void> {
     console.log(`\nIniciando ingestión desde: ${docsPath}`);
@@ -45,6 +47,8 @@ export async function startCLI(): Promise<void> {
 
     const devAssistantAgent = new DevAssistantAgent();
 
+    const rateLimiter = createRateLimiter();
+
     console.log("╔════════════════════════════════════════╗");
     console.log("║         DevAssistant v1.0              ║");
     console.log("║    Agente de Documentación y Código    ║");
@@ -66,21 +70,33 @@ export async function startCLI(): Promise<void> {
             }
             if (userInput === "/stats") {
                 const stats = devAssistantAgent.getStats();
+                const sessionCost = calculateCost({
+                    inputTokens: stats.inputTokens,
+                    outputTokens: stats.outputTokens,
+                    model: config.anthropicModel
+                })
                 console.log(`\n📊 Estadísticas de la conversación:`);
                 console.log(`   • Turnos: ${stats.turns}`);
                 console.log(`   • Tokens de entrada acumulados: ${stats.inputTokens}`);
                 console.log(`   • Tokens de salida acumulados: ${stats.outputTokens}`);
+                console.log(`   • Costo estimado de sesión: ${sessionCost.formatted}`);
                 console.log(`   • Tools calls en último turno: ${stats.toolsCallsLastTurn}\n`);
                 promptUser();
                 return;
             }
             if (userInput === "/exit" || userInput === "/salida") {
                 const stats = devAssistantAgent.getStats();
+                const sessionCost = calculateCost({
+                    inputTokens: stats.inputTokens,
+                    outputTokens: stats.outputTokens,
+                    model: config.anthropicModel
+                })
                 console.log(`\n¡Hasta luego!`);
                 console.log(
                     `Resumen: ${stats.turns} turnos ` +
                     `${stats.inputTokens} tokens de entrada ` +
-                    `${stats.outputTokens} tokens de salida `
+                    `${stats.outputTokens} tokens de salida ` +
+                    `${sessionCost.formatted} coste estimado `
                 );
                 rl.close();
                 return;
@@ -119,9 +135,19 @@ export async function startCLI(): Promise<void> {
                 return;
             }
 
+
             try {
+                const guardRails = checkGuardRails(userInput, rateLimiter);
+                if (!guardRails.safe) {
+                    console.log(`\n${guardRails.reason}`);
+                    promptUser();
+                    return;
+                }
+
+                const secureText = guardRails.sanitized;
+
                 process.stdout.write(`\nDevAssistantAgent: \n\n`);
-                const response = await devAssistantAgent.chat(userInput, (fragment) => {
+                const response = await devAssistantAgent.chat(secureText, (fragment) => {
                     process.stdout.write(fragment);
                 })
                 process.stdout.write(`n`);
