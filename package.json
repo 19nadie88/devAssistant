@@ -12,7 +12,8 @@
     "demo": "tsx src/agent/demo.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "vitest"
+    "test": "vitest run",
+    "test:watch": "vitest --watch"
   },
   "keywords": [
     "ai",
