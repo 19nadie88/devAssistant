@@ -1,3 +1,4 @@
+import { stripUnsafeControls } from "../security/guardrails.js";
 import { DevAssistantAgent } from "./agent.js";
 
 // === Utilidades de presentación ===
@@ -51,7 +52,7 @@ async function exploreCode(
     console.log("DevAssistant: ");
 
     const response = await devAssistantAgent.chat(question, (fragment) => {
-        process.stdout.write(fragment);
+        process.stdout.write(stripUnsafeControls(fragment).replace(/\r/g, ""));
     });
 
     process.stdout.write("\n");
@@ -82,7 +83,7 @@ async function searchDocumentation(
     console.log("DevAssistant: ");
 
     const response = await devAssistantAgent.chat(question, (fragment) => {
-        process.stdout.write(fragment);
+        process.stdout.write(stripUnsafeControls(fragment).replace(/\r/g, ""));
     });
 
     process.stdout.write("\n");
@@ -117,7 +118,7 @@ async function executeMultiToolTask(
     console.log("DevAssistant: ");
 
     const chatResponse = await devAssistantAgent.chat(question, (fragment) => {
-        process.stdout.write(fragment);
+        process.stdout.write(stripUnsafeControls(fragment).replace(/\r/g, ""));
     });
 
     process.stdout.write("\n");
@@ -151,7 +152,7 @@ async function registerBugIssue(
     console.log("DevAssistant: ");
 
     const response = await devAssistantAgent.chat(question, (fragment) => {
-        process.stdout.write(fragment);
+        process.stdout.write(stripUnsafeControls(fragment).replace(/\r/g, ""));
     });
 
     process.stdout.write("\n");
@@ -172,8 +173,7 @@ async function runDemo(): Promise<void> {
     console.log("║           Sección 6: Agente Completo                       ║");
     console.log("╚════════════════════════════════════════════════════════════╝");
     console.log("");
-    console.log("Esta demo ejecuta 4 escenarios para mostrar las capacidades");
-    console.log("del DevAssistantAgent sin necesidad de input del usuario.");
+    console.log("Esta demo ejecuta 4 escenarios y crea un issue de ejemplo en ./issues/.");
 
     const devAssistant = new DevAssistantAgent();
 
@@ -197,8 +197,12 @@ async function runDemo(): Promise<void> {
 
     // Escenario 4
     logSeparator();
-    await registerBugIssue(devAssistant);
-    devAssistant.clearHistory();
+    let issueAuthorized = false;
+    await registerBugIssue(new DevAssistantAgent(undefined, async () => {
+        if (issueAuthorized) return false;
+        issueAuthorized = true;
+        return true;
+    }));
     await pauseExecution();
 
     // Resumen final
@@ -215,7 +219,7 @@ async function runDemo(): Promise<void> {
 }
 
 // Entry point
-runDemo().catch((error: Error) => {
-    console.error("Error en la demo:", error.message);
+runDemo().catch(() => {
+    console.error("No se pudo completar la demo.");
     process.exit(1);
 });

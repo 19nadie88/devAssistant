@@ -14,7 +14,7 @@ const PRICING: Record<string, { input: number; output: number }> = {
     "text-embedding-3-large": { input: 0.13, output: 0 },
 };
 
-const FALLBACK_PRICING = PRICING["claude-sonnet-4-6"];
+const FALLBACK_PRICING = PRICING["claude-sonnet-4-6"]!;
 
 export interface TokenUsage {
     inputTokens: number;
@@ -33,23 +33,24 @@ export interface CostBreakdown {
 function formatUSD(amount: number): string {
     if (amount === 0) return `$0.0`;
 
-    if (amount < 0.001) return `$0.001`;
-
-    if (amount < 0.01) return `$${amount.toFixed(4)}`;
+    if (amount < 0.0001) return "< $0.0001";
 
     return `$${amount.toFixed(4)}`;
 }
 
 export function calculateCost(usage: TokenUsage): CostBreakdown {
-    const pricing = PRICING[usage.model];
+    if (![usage.inputTokens, usage.outputTokens].every(tokens => Number.isSafeInteger(tokens) && tokens >= 0)) {
+        throw new Error("Los tokens deben ser enteros no negativos.");
+    }
+    const pricing = Object.hasOwn(PRICING, usage.model) ? PRICING[usage.model] : undefined;
     if (!pricing) {
         console.warn(`Modelo ${usage.model} no tiene precio definido. Usaremos Claude Sonnet como estimación`);
     }
 
     const activePricing = pricing ?? FALLBACK_PRICING;
 
-    const inputCost = (usage.inputTokens / 1_000_000) * activePricing!.input;
-    const outputCost = (usage.outputTokens / 1_000_000) * activePricing!.output;
+    const inputCost = (usage.inputTokens / 1_000_000) * activePricing.input;
+    const outputCost = (usage.outputTokens / 1_000_000) * activePricing.output;
     const totalCost = inputCost + outputCost;
     return {
         inputCost,

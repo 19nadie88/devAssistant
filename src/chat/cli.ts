@@ -1,43 +1,10 @@
 import * as readline from 'readline';
-import { processDirectory } from '../rag/chunker.js';
-import { generateEmbeddings } from '../rag/embeddings.js';
-import { VectorStore } from '../rag/vector-store.js';
+import { runIngest } from '../rag/ingest.js';
 import config from '../config.js';
-import { resetStore } from '../rag/retriever.js';
 import { DevAssistantAgent } from '../agent/agent.js';
 import { ALL_TOOL_DEFINITIONS } from '../agent/tool-registry.js';
-import { checkGuardRails, createRateLimiter } from '../security/guardrails.js';
+import { checkGuardRails, createRateLimiter, stripUnsafeControls } from '../security/guardrails.js';
 import { calculateCost } from '../utils/cost-calculator.js';
-
-async function ingestDocs(docsPath: string): Promise<void> {
-    console.log(`\nIniciando ingestión desde: ${docsPath}`);
-
-    const chunks = await processDirectory(docsPath);
-
-    if (chunks.length === 0) {
-        console.log("No se encontraron archivos .md en ese directorio.");
-        return;
-    }
-
-    console.log(`Generando embeddings para ${chunks.length} chunks...`);
-    const embeddings = await generateEmbeddings(chunks.map((c) => c.content));
-
-    const store = new VectorStore(config.dbPath);
-    store.clear();
-
-    for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i];
-        const embedding = embeddings[i];
-        if (chunk && embedding) store.insert(chunk, embedding);
-    }
-
-    console.log(`${store.size} chunks almacenados en ${config.dbPath}`);
-    store.close();
-
-    // Reiniciar el singleton
-    resetStore();
-    console.log("Vector store actualizado — listo para búsquedas\n");
-}
 
 export async function startCLI(): Promise<void> {
     const rl = readline.createInterface({
@@ -45,7 +12,20 @@ export async function startCLI(): Promise<void> {
         output: process.stdout
     })
 
-    const devAssistantAgent = new DevAssistantAgent();
+    let closed = false;
+    rl.on("close", () => { closed = true; });
+    const devAssistantAgent = new DevAssistantAgent(undefined, (title, description) => {
+        if (closed) return Promise.resolve(false);
+        console.log(`\nIssue propuesto: ${JSON.stringify({ título: stripUnsafeControls(title), descripción: stripUnsafeControls(description) })}`);
+        return new Promise(resolve => {
+            const onClose = () => resolve(false);
+            rl.once("close", onClose);
+            rl.question("¿Guardar este issue en ./issues/? [s/N] ", answer => {
+                rl.off("close", onClose);
+                resolve(answer.trim().toLowerCase() === "s");
+            });
+        });
+    });
 
     const rateLimiter = createRateLimiter();
 
@@ -62,6 +42,7 @@ export async function startCLI(): Promise<void> {
 
 
     const promptUser = (): void => {
+        if (closed) return;
         rl.question("Tú: ", async (input) => {
             const userInput = input.trim();
             if (!userInput) {
@@ -125,10 +106,9 @@ export async function startCLI(): Promise<void> {
                 const docsDirectory = userInput.slice("/ingest".length).trim() || config.docsPath;
 
                 try {
-                    await ingestDocs(docsDirectory);
-                } catch (error) {
-                    const err = error as Error;
-                    console.error(`\nError durante la ingestión: ${err.message}`);
+                    await runIngest(docsDirectory);
+                } catch {
+                    console.error("\nNo se pudo completar la ingestión.");
                 }
                 console.log("");
                 promptUser();
@@ -137,7 +117,7 @@ export async function startCLI(): Promise<void> {
 
 
             try {
-                const guardRails = checkGuardRails(userInput, rateLimiter);
+                const guardRails = checkGuardRails(input, rateLimiter);
                 if (!guardRails.safe) {
                     console.log(`\n${guardRails.reason}`);
                     promptUser();
@@ -148,17 +128,16 @@ export async function startCLI(): Promise<void> {
 
                 process.stdout.write(`\nDevAssistantAgent: \n\n`);
                 const response = await devAssistantAgent.chat(secureText, (fragment) => {
-                    process.stdout.write(fragment);
+                    process.stdout.write(stripUnsafeControls(fragment).replace(/\r/g, ""));
                 })
-                process.stdout.write(`n`);
+                process.stdout.write("\n");
                 if (response.toolsUsed.length > 0) {
                     const uniqueTools = [...new Set(response.toolsUsed)];
                     console.log(`\nHerramientas utilizadas: ${uniqueTools}`);
                 }
                 console.log("");
-            } catch (error) {
-                const err = error as Error;
-                console.error(`Error: ${err.message}`);
+            } catch {
+                console.error("Error durante la consulta. Comprueba la configuración y vuelve a intentarlo.");
             }
             promptUser();
         });

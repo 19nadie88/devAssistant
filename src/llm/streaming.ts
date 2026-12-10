@@ -1,3 +1,4 @@
+import { stripUnsafeControls } from "../security/guardrails.js";
 import config from "../config.js";
 import { client } from "./anthropic-client.js";
 
@@ -15,7 +16,7 @@ export async function streamClaude(propmt: string, systemPropmt?: string): Promi
     let fullResponse: string = "";
 
     responseStream.on("text", (chunk) => {
-        process.stdout.write(chunk);
+        process.stdout.write(stripUnsafeControls(chunk).replace(/\r/g, ""));
         fullResponse += chunk;
     })
 

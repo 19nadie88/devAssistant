@@ -1,118 +1,45 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 
-const PROJECT_ROOT = process.cwd();
+import { isAllowedName, readWorkspaceText, resolveWorkspacePath } from "../security/workspace-files.js";
 
 const MAX_FILE_SIZE = 50_000;
-
 const MAX_SEARCH_RESULTS = 20;
-
 const CONTEXT_LINES = 2;
-
-function resolveSecurePath(targetPath: string): string | null {
-
-    const absolutePath = path.resolve(PROJECT_ROOT, targetPath);
-
-    const projectWithSep = PROJECT_ROOT + path.sep;
-
-    if (!absolutePath.startsWith(projectWithSep) && absolutePath !== PROJECT_ROOT) {
-        return null;
-    }
-
-    return absolutePath;
-}
+const MAX_SCANNED_ENTRIES = 2000;
+const MAX_LIST_CHARS = 30_000;
+const MAX_CONTEXT_LINE_CHARS = 500;
 
 async function collectFiles(dirPath: string, extension?: string): Promise<string[]> {
     const results: string[] = [];
 
-    let entries;
-
-    try {
-        entries = await fs.readdir(dirPath, { withFileTypes: true });
-    } catch {
-        return results;
-    }
-
-    for (const entry of entries) {
-        if (entry.name === 'node_modules' || entry.name.startsWith(".")) {
-            continue
-        }
-        const fullPath = path.join(dirPath, entry.name);
-        if (entry.isDirectory()) {
-            const subfiles = await collectFiles(fullPath, extension);
-            results.push(...subfiles);
-        } else if (entry.isFile()) {
-            if (!extension || entry.name.endsWith(extension)) {
-                results.push(fullPath);
-            }
+    const pending = [dirPath];
+    let visited = 0;
+    while (pending.length && visited < MAX_SCANNED_ENTRIES) {
+        const directory = pending.pop()!;
+        const safeDirectory = await resolveWorkspacePath(directory);
+        const handle = await fs.opendir(safeDirectory);
+        for await (const entry of handle) {
+            if (++visited > MAX_SCANNED_ENTRIES) break;
+            if (!isAllowedName(entry.name)) continue;
+            const fullPath = path.join(safeDirectory, entry.name);
+            if (entry.isDirectory()) pending.push(fullPath);
+            else if (entry.isFile() && (!extension || entry.name.endsWith(extension))) results.push(fullPath);
         }
     }
-    return results;
+    return results.sort();
 }
 
 async function executeListFiles(params: {
     path: string,
     extension?: string
 }): Promise<string> {
-    const securePath = resolveSecurePath(params.path);
-    if (!securePath) {
-        return `Error de seguridad: la ruta ${params.path} intenta acceder fuera del proyecto`;
-    }
-
-    try {
-        const stat = await fs.stat(securePath);
-        if (!stat.isDirectory()) {
-            return `Error: ${params.path} no es un directorio`
-        }
-    } catch {
-        return `Error: el directorio ${params.path} no existe`;
-    }
-
+    const securePath = await resolveWorkspacePath(params.path);
     const files = await collectFiles(securePath, params.extension);
-    if (files.length === 0) {
-        const filterFile = params.extension ? `con extensión ${params.extension}` : "";
-        return `No se encontraron los archivos ${filterFile} en ${params.path}`;
-    }
-
-    const relativePaths = files.map(file => path.relative(PROJECT_ROOT, file));
-    return relativePaths.join("\\n");
-}
-
-async function executeReadFile(params: {
-    file_path: string
-}): Promise<string> {
-    const securePath = resolveSecurePath(params.file_path);
-    if (!securePath) {
-        return `Error de seguridad: la ruta ${params.file_path} intenta acceder fuera del proyecto`;
-    }
-
-    try {
-        const stat = await fs.stat(securePath);
-        if (stat.isDirectory()) {
-            return `Error: ${params.file_path} es un directorio, no un archivo.`
-        }
-
-        if (stat.size > MAX_FILE_SIZE) {
-            return `Error: Archivo demasiado grande (${stat.size} bytes)` +
-                `Considera leer una sección específica`;
-        }
-
-        const content = await fs.readFile(securePath, "utf-8")
-
-        if (content.length > MAX_FILE_SIZE) {
-            return content.slice(0, MAX_FILE_SIZE) + "\\n\n... [ARCHIVO TRUNCADO]";
-        }
-
-        return content;
-
-    } catch (error) {
-        const err = error as NodeJS.ErrnoException;
-        if (err.code === "ENOENT") {
-            return `Error: el archivo ${params.file_path} no existe`;
-        }
-
-        return `Error al leer el archivo ${params.file_path}`;
-    }
+    if (files.length === 0) return "No se encontraron archivos.";
+    const output = files.map(file => path.relative(process.cwd(), file)).join("\n");
+    if (output.length <= MAX_LIST_CHARS) return output;
+    return output.slice(0, output.lastIndexOf("\n", MAX_LIST_CHARS)) + "\n[Lista truncada]";
 }
 
 async function executeSearchCode(params: {
@@ -121,11 +48,7 @@ async function executeSearchCode(params: {
     extension?: string,
 }): Promise<string> {
     const searchPath = params.path ?? ".";
-    const securePath = resolveSecurePath(searchPath);
-    if (!securePath) {
-        return `Error de seguridad: la ruta ${searchPath} intenta acceder fuera del proyecto`;
-    }
-
+    const securePath = await resolveWorkspacePath(searchPath);
     const files = await collectFiles(securePath, params.extension);
 
     const results: string[] = [];
@@ -137,13 +60,13 @@ async function executeSearchCode(params: {
         let content: string;
 
         try {
-            content = await fs.readFile(file, "utf-8");
+            content = await readWorkspaceText(file, MAX_FILE_SIZE);
         } catch {
             continue;
         }
 
         const lines = content.split("\n");
-        const relativePath = path.relative(PROJECT_ROOT, file);
+        const relativePath = path.relative(process.cwd(), file);
 
         for (let i = 0; i < lines.length; i++) {
             if (totalMatches >= MAX_SEARCH_RESULTS) break;
@@ -160,7 +83,10 @@ async function executeSearchCode(params: {
             const endLine = Math.min(lines.length - 1, i + CONTEXT_LINES);
 
             for (let j = startLine; j <= endLine; j++) {
-                const contextLine = lines[j] == "";
+                const fullLine = lines[j] ?? "";
+                const contextLine = fullLine.length <= MAX_CONTEXT_LINE_CHARS
+                    ? fullLine
+                    : fullLine.slice(0, MAX_CONTEXT_LINE_CHARS) + "…";
                 const lineNumber = j + 1;
                 const prefix = j === i ? ">" : " ";
                 contextBlock.push(`${prefix} ${relativePath}: ${lineNumber}: ${contextLine}`);
@@ -176,29 +102,38 @@ async function executeSearchCode(params: {
 
     const header = totalMatches >= MAX_SEARCH_RESULTS ? `Coincidencias: ${MAX_SEARCH_RESULTS}` : `Coincidencias: ${totalMatches}`;
 
-    return header + results.join("\n\n");
+    return header + "\n" + results.join("\n\n");
 }
 
 export async function executeTool(name: string, params: Record<string, unknown>): Promise<string> {
+    try {
+        return await dispatchTool(name, params);
+    } catch (error) {
+        if (error instanceof Error && !("code" in error)) throw error;
+        throw new Error("No se pudo acceder a la ruta solicitada.");
+    }
+}
+
+async function dispatchTool(name: string, params: Record<string, unknown>): Promise<string> {
     switch (name) {
         case "list_files": {
             const p = params as { path?: unknown, extension?: unknown };
             if (typeof p.path !== "string") {
-                return "Error: el parámetro 'path' es requerido y debe ser string";
+                throw new Error("El parámetro 'path' es requerido y debe ser string");
             }
             return executeListFiles({ path: p.path, extension: typeof p.extension === "string" ? p.extension : undefined });
         }
         case "read_file": {
             const p = params as { file_path?: unknown };
             if (typeof p.file_path !== "string") {
-                return "Error: el parámetro 'file_path' es requerido y debe ser string";
+                throw new Error("El parámetro 'file_path' es requerido y debe ser string");
             }
-            return executeReadFile({ file_path: p.file_path });
+            return readWorkspaceText(p.file_path, MAX_FILE_SIZE);
         }
         case "search_code": {
             const p = params as { pattern: unknown, path?: unknown, extension?: unknown };
-            if (typeof p.pattern !== "string") {
-                return "Error: el parámetro 'pattern' es requerido y debe ser string";
+            if (typeof p.pattern !== "string" || p.pattern.length === 0) {
+                throw new Error("El parámetro 'pattern' es requerido y debe ser string");
             }
             return executeSearchCode({
                 pattern: p.pattern,
@@ -207,6 +142,6 @@ export async function executeTool(name: string, params: Record<string, unknown>)
             });
         }
         default:
-            return `Error: tool desconocida "${name}". Tools disponibles: list_files, read_files, search_code`;
+            throw new Error("Herramienta desconocida. Herramientas disponibles: list_files, read_file, search_code.");
     }
 }

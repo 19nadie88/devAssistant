@@ -34,22 +34,21 @@ export interface Chunk {
 }
 
 export interface RetrievedChunk extends Chunk {
-    score: number;
+    distance: number;
 }
 
 export interface SearchResult {
     chunk: Chunk;
-    score: number;
+    distance: number;
 }
 
-export type ModelProvider = "anthropic" | "openai";
+export type ModelProvider = "anthropic";
 
 export interface AppConfig {
     provider: ModelProvider;
     anthropicApiKey: string;
     openaiApiKey: string;
     anthropicModel: string;
-    openaiModel: string;
     openaiEmbeddingModel: string;
     docsPath: string;
     dbPath: string;

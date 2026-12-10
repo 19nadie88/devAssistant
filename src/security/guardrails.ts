@@ -112,15 +112,18 @@ const INJECTION_PATTERNS: Array<{ name: string; regex: RegExp }> = [
     },
 ];
 
+export function stripUnsafeControls(text: string): string {
+    return text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, "");
+}
+
 export function sanitizeInput(input: string): string {
     const MAX_LENGTH = 8_000;
-    let result = input
-        .replace(/\0/g, "") // Null bites eliminados
-        .replace(/\n{3,}/g, "\n\n") // Se permiten solo 2 saltos de línea
-        .replace(/[\x00-\x1F\x7F]/g, ""); // chars de control eliminados
+    const result = stripUnsafeControls(input);
 
     if (result.length > MAX_LENGTH) {
-        result = result.slice(0, MAX_LENGTH) + "\nExcede el límite - cortado a 8000 chars";
+        let boundary = MAX_LENGTH;
+        if (/[\uDC00-\uDFFF]/.test(result.charAt(boundary))) boundary--;
+        return result.slice(0, boundary) + "\nExcede el límite - cortado a 8000 chars";
     }
 
     return result;
@@ -140,7 +143,7 @@ export function detectPromptInjection(input: string): {
 
 export function checkGuardRails(input: string, rateLimiter: RateLimiter): GuardRailResult {
     const sanitized = sanitizeInput(input);
-    const injectionCheck = detectPromptInjection(input);
+    const injectionCheck = detectPromptInjection(sanitized);
     if (injectionCheck.detected) {
         console.warn(`Prompt injection detectado: ${injectionCheck.pattern}`);
         return {

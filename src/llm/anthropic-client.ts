@@ -1,7 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import config from "../config.js";
 
-const client = new Anthropic({ apiKey: config.anthropicApiKey });
+const client = new Anthropic({ apiKey: config.anthropicApiKey, maxRetries: 0 });
 
 export async function askClaude(propmt: string, systemPropmt?: string): Promise<string> {
     const response = await client.messages.create({

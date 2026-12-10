@@ -31,7 +31,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         description:
             "Lee el contenido completo de un archivo del proyecto. " +
             "Útil para inspeccionar código fuente, configuración, o documentación. " +
-            "Limitado a archivos de máximo 50,000 caracteres.",
+            "Limitado a archivos de máximo 50 000 bytes.",
         input_schema: {
             type: "object",
             properties: {

@@ -6,6 +6,7 @@ import config from "../config.js";
 import { executeTool } from "./executor.js";
 
 const MAX_ITERATIONS = 10;
+const MAX_TOOLS = 8;
 
 export async function runWithTools(prompt: string, systemPrompt?: string, tools?: ToolDefinition[]): Promise<string> {
 
@@ -13,7 +14,8 @@ export async function runWithTools(prompt: string, systemPrompt?: string, tools?
         role: "user", content: prompt
     }];
 
-    const sdkTools = (tools ?? TOOL_DEFINITIONS as Anthropic.Messages.Tool[]);
+    const sdkTools = (tools ?? TOOL_DEFINITIONS) as Anthropic.Messages.Tool[];
+    let toolCalls = 0;
 
     for (let i = 0; i < MAX_ITERATIONS; i++) {
         console.log(`\nPensando...(iteración ${i + 1})`);
@@ -43,27 +45,35 @@ export async function runWithTools(prompt: string, systemPrompt?: string, tools?
 
             const toolUseBlocks = response.content.filter((block): block is Anthropic.Messages.ToolUseBlock => block.type === "tool_use");
 
-            const results = await Promise.all(
-                toolUseBlocks.map(async (block) => {
-                    console.log(`Ejecutando tool: ${block.name} (${JSON.stringify(block.input)})`);
+            const results: Anthropic.Messages.ToolResultBlockParam[] = [];
+            for (const block of toolUseBlocks) {
+                if (toolCalls === MAX_TOOLS || !block.input || typeof block.input !== "object" || Array.isArray(block.input)) {
+                    results.push({
+                        type: "tool_result",
+                        tool_use_id: block.id,
+                        content: toolCalls === MAX_TOOLS ? "Maximum tool calls reached." : "Entrada inválida.",
+                        is_error: true,
+                    });
+                    continue;
+                }
 
-                    const toolOutput = await executeTool(block.name, block.input as Record<string, unknown>);
-
-                    console.log(`Tool completada: ${block.name}`);
-
-                    return toolOutput;
-                })
-            )
-
-            const toolResultContent: Anthropic.Messages.ToolResultBlockParam[] = toolUseBlocks.map((block, i) => ({
-                type: "tool_result" as const,
-                tool_use_id: block.id,
-                content: results[i] ?? "Error: resultado vacío"
-            }));
+                toolCalls++;
+                try {
+                    const content = await executeTool(block.name, block.input as Record<string, unknown>);
+                    results.push({ type: "tool_result", tool_use_id: block.id, content });
+                } catch (error) {
+                    results.push({
+                        type: "tool_result",
+                        tool_use_id: block.id,
+                        content: error instanceof Error ? error.message : "La herramienta no pudo completarse.",
+                        is_error: true,
+                    });
+                }
+            }
 
             messages.push({
                 role: "user",
-                content: toolResultContent
+                content: results
             });
 
             continue;

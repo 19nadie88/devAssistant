@@ -9,7 +9,7 @@ DevAssistant es una CLI conversacional que combina **Retrieval Augmented Generat
 ## Características
 
 - **RAG sobre documentación Markdown** — indexa archivos `.md` en un vector store local (SQLite + sqlite-vec) y responde citando fuentes exactas.
-- **Agente autónomo** — loop agentic con hasta 8 tool calls por turno: lista archivos, lee código y busca patrones en el codebase.
+- **Agente autónomo** — loop agentic con hasta 8 intentos de herramienta y 10 llamadas a Claude por turno. Lista archivos, lee código y busca patrones en el codebase.
 - **Streaming de respuestas** — output en tiempo real directamente en la terminal.
 - **Guardrails de seguridad** — detección de prompt injection (inglés y español), sanitización de entradas y rate limiting configurable.
 - **Calculadora de costos** — estima el costo USD de cada sesión según el modelo y los tokens consumidos.
@@ -33,7 +33,7 @@ DevAssistant es una CLI conversacional que combina **Retrieval Augmented Generat
 
 | Herramienta                    | Versión mínima |
 | ------------------------------ | -------------- |
-| Node.js                        | 18+            |
+| Node.js                        | 22.12+ (LTS)    |
 | npm                            | 9+             |
 | API Key de Anthropic           | —              |
 | API Key de OpenAI (embeddings) | —              |
@@ -65,21 +65,21 @@ Edita `.env` con tus valores:
 
 ```env
 # API Keys
-ANTHROPIC_API_KEY=sk-ant-...
-OPENAI_API_KEY=sk-...
+ANTHROPIC_API_KEY=
+OPENAI_API_KEY=
 
-# Proveedor de LLM: anthropic | openai
+# Proveedor conversacional admitido
+# Esta variable es opcional; el valor por defecto es anthropic.
 MODEL_PROVIDER=anthropic
 
 # Modelos
 ANTHROPIC_MODEL=claude-sonnet-4-6
-OPENAI_MODEL=gpt-4o-mini
 OPENAI_EMBEDDING_MODEL=text-embedding-3-small
 
 # RAG
 DOCS_PATH=./docs/sample-project   # directorio con tus archivos .md
 DB_PATH=./data/vectors.db         # ruta del vector store
-RAG_TOP_K=5                       # chunks a recuperar por búsqueda
+RAG_TOP_K=5                       # chunks a recuperar, entre 1 y 10
 ```
 
 > **Nota:** Nunca hagas commit del archivo `.env`. Está incluido en `.gitignore`.
@@ -104,6 +104,7 @@ Indexa los archivos Markdown de tu proyecto para habilitar el RAG:
 
 ```bash
 npm run ingest
+npm run ingest -- ./docs/mi-proyecto
 # o desde la CLI:
 /ingest ./docs/mi-proyecto
 ```
@@ -121,7 +122,7 @@ npm run demo
 Ejecuta el ejercicio de code review:
 
 ```bash
-npm run review
+npm run review -- ./src/config.ts
 ```
 
 ---
@@ -155,7 +156,7 @@ Usuario (CLI)
      │                            │  • Sanitización       │
      ▼                            └──────────────────────┘
 ┌─────────────────┐
-│ DevAssistantAgent│   agentic loop (max 8 tool calls/turno)
+│ DevAssistantAgent│   agentic loop (8 herramientas y 10 llamadas/turno)
 │   agent.ts       │◄────────────────────────────────────┐
 └─────────────────┘                                      │
      │  streaming                                        │
@@ -185,7 +186,25 @@ RAG Pipeline (modo /ingest + consulta directa)
 1. El usuario envía un mensaje; los guardrails lo validan y sanitizan.
 2. El agente llama a Claude con las tools definidas.
 3. Si Claude responde con `tool_use`, el executor invoca la herramienta y devuelve el resultado.
-4. El ciclo se repite hasta `end_turn` o el límite de 8 tool calls.
+4. Claude puede responder después de que se agote el presupuesto de herramientas. Cada herramienta rechazada recibe un resultado de error con su identificador.
+5. Con streaming, cada iteración usa una única generación. Los fragmentos visibles se devuelven en el mismo orden y los bloques se conservan en el historial.
+
+### Archivos, ingestión y costes
+
+- Ejecuta DevAssistant desde el directorio que quieras autorizar como espacio de trabajo. Las herramientas de archivos, el revisor y la ingestión aplican sus exclusiones a ese directorio. Se bloquean rutas externas, enlaces simbólicos, nombres sensibles y algunos patrones reconocibles de credenciales. Indexa únicamente documentación apta para enviarse a OpenAI y Claude.
+- La CLI pide confirmación antes de que `create_issue` escriba un Markdown en `./issues/`. La demo autoriza la creación de un issue de ejemplo durante su último escenario.
+- Una ingestión correcta reemplaza el índice en una transacción. Si el directorio está vacío o falla un lote de embeddings se conserva el índice previo. Se admiten `text-embedding-3-small` y `text-embedding-3-large` a 1 536 dimensiones. Vuelve a indexar si cambias de modelo o quieres regenerar chunks anteriores. Los resultados muestran la distancia euclídea L2, donde un valor menor indica mayor cercanía en el espacio vectorial.
+- `/stats` estima el coste de las llamadas a Claude con las tarifas base del modelo. Los tokens de embeddings y el precio específico de caché quedan fuera de esa estimación. Una interrupción del stream solo permite contabilizar los tokens que Claude haya comunicado.
+
+### Validación local
+
+```bash
+npm test
+npm run typecheck
+npm run build
+```
+
+Vitest usa proveedores simulados, bases de datos temporales y archivos de prueba. Consulta [AUDIT_REPORT.md](AUDIT_REPORT.md) para el alcance y los resultados de la auditoría.
 
 ---
 
@@ -213,7 +232,7 @@ dev-assistant/
 │   │   ├── chunker.ts            # División de documentos en chunks
 │   │   ├── embeddings.ts         # Generación de embeddings (OpenAI)
 │   │   ├── ingest.ts             # Script de ingestión standalone
-│   │   ├── rag-chain.ts          # Cadena RAG completa
+│   │   ├── rag-chains.ts         # Cadena RAG completa
 │   │   ├── retriever.ts          # Búsqueda por similitud vectorial
 │   │   └── vector-store.ts       # CRUD sobre SQLite + sqlite-vec
 │   ├── security/

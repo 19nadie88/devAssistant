@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { resolveWorkspacePath } from "../security/workspace-files.js";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { ToolDefinition } from "../types.js";
@@ -23,9 +25,9 @@ const SEARCH_DOCS_TOOL: ToolDefinition = {
                 description: "La pregunta o tema a buscar en la documentación.",
             },
             top_k: {
-                type: "number",
+                type: "integer",
                 description:
-                    "Número de fragmentos a recuperar (default: 5, máximo: 10).",
+                    "Número de fragmentos a recuperar (entre 1 y 10; por defecto, RAG_TOP_K).",
             },
         },
         required: ["query"],
@@ -37,7 +39,7 @@ const CREATE_ISSUE_TOOL: ToolDefinition = {
         "Crea un issue o tarea en el directorio ./issues/ del proyecto. " +
         "Úsala cuando el usuario quiera reportar un bug, registrar una mejora, " +
         "o crear una tarea de seguimiento. " +
-        "Los issues se guardan como archivos Markdown con numeración automática.",
+        "Los issues se guardan como archivos Markdown con un identificador único.",
     input_schema: {
         type: "object",
         properties: {
@@ -70,24 +72,21 @@ async function executeSearchDocs(params: {
     top_k?: number
 }): Promise<string> {
     try {
-        const topK = Math.min(params.top_k ?? 5, 10);
-        const chunks = await retrieveContext(params.query, topK);
+        const chunks = await retrieveContext(params.query, params.top_k);
         if (chunks.length === 0) {
             return (
-                "No se encontraron documentos relevantes para esta consulta" +
+                "No se encontraron documentos relevantes para esta consulta. " +
                 "Asegúrate de ingestar la documentación con /ingest"
             );
         }
         const results = chunks.map((chunk) => {
             const source = chunk.metadata.source;
             const section = chunk.metadata.heading;
-            const score = (chunk.score * 1000).toFixed(0);
-            return `Fuente: ${source} | Sección: ${section} | Score: ${score}%\n${chunk.content}`
+            return `Fuente: ${source} | Sección: ${section} | Distancia L2: ${chunk.distance.toFixed(4)}\n${chunk.content}`
         }).join("\n\n---\n\n");
         return `Se encontraron ${chunks.length} fragmentos relevantes:\n\n${results}`;
-    } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return `Error al buscar en la documentación: ${message}`;
+    } catch {
+        throw new Error("No se pudo buscar en la documentación.");
     }
 }
 
@@ -98,41 +97,28 @@ async function executeCreateIssue(params: {
     priority?: string
 }): Promise<string> {
     try {
-        const issuesDir = "./issues";
-        await fs.mkdir(issuesDir, { recursive: true });
+        try {
+            await fs.mkdir(path.join(process.cwd(), "issues"), { mode: 0o700 });
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+        const issuesDir = await resolveWorkspacePath("issues");
+        const id = randomUUID();
+        const fileName = `Issue-${id}.md`;
+        const date = new Date().toISOString().slice(0, 10);
+        const title = params.title.replace(/[\x00-\x1F\x7F-\x9F]/g, " ");
+        const content = [
+            `# Issue ${id}: ${title}`, "", "## Metadata", "",
+            `- **Fecha:** ${date}`,
+            `- **Prioridad:** ${params.priority ?? "medium"}`,
+            `- **Etiquetas:** ${params.labels?.join(", ") || "Sin etiquetas"}`,
+            "- **Estado:** abierto", "", "## Descripción", "", params.description, "",
+        ].join("\n");
 
-        const existingFiles = await fs.readdir(issuesDir);
-        const existingIssues = existingFiles.filter(file => file.endsWith(".md"));
-
-        const issuesNumber = existingIssues.length + 1;
-
-        const formattedNumber = String(issuesNumber).padStart(3, "0");
-        const fileName = `Issue-${formattedNumber}`;
-        const fullPath = path.join(issuesDir, fileName);
-
-        const date = new Date().toISOString().substring(0, 10);
-
-        const labelsStr = params.labels?.join(", ") ?? "Sin etiquetas";
-        const priority = params.priority ?? "medium";
-
-        const content = `# Issue #${issuesNumber}: ${params.title}
-                        ## Metadata
-                        - **Fecha:** ${date}
-                        - **Prioridad:** ${priority}
-                        - **Etiquetas:** ${labelsStr}
-                        - **Estado:** abierto
-                        ## Descripción
-                        ${params.description}
-                        ---
-                        *Issue creado automáticamente por DevAssistant*
-                        `;
-
-        await fs.writeFile(fullPath, content, "utf-8");
-        return `Issue creada satisfactoriamente: ${fullPath}\nTítulo: ${params.title}`;
-
-    } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return `Error al crear el issue: ${message}`;
+        await fs.writeFile(path.join(issuesDir, fileName), content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+        return `Issue creado: issues/${fileName}`;
+    } catch {
+        throw new Error("No se pudo crear el issue en el directorio autorizado.");
     }
 }
 
@@ -152,17 +138,26 @@ export async function executeAnyTool(
         case 'read_file':
         case 'search_code':
             return executeTool(name, params)
-        case 'search_docs':
-            return executeSearchDocs(params as { query: string, top_k: number });
-        case 'create_issue':
-            return executeCreateIssue(params as {
-                title: string;
-                description: string;
-                labels?: string[];
-                priority?: string;
-            })
+        case "search_docs": {
+            const { query, top_k } = params;
+            if (typeof query !== "string" || !query.trim() || query.length > 8000 ||
+                (top_k !== undefined && (typeof top_k !== "number" || !Number.isInteger(top_k) || top_k < 1 || top_k > 10))) {
+                throw new Error("Query o top_k inválidos.");
+            }
+            return executeSearchDocs({ query, top_k });
+        }
+        case "create_issue": {
+            const { title, description, labels, priority } = params;
+            if (typeof title !== "string" || !title.trim() || title.length > 200 ||
+                typeof description !== "string" || !description.trim() || description.length > 8000 ||
+                (labels !== undefined && (!Array.isArray(labels) || labels.length > 20 ||
+                    labels.some(label => typeof label !== "string" || label.length > 60 || /[\x00-\x1F\x7F-\x9F]/.test(label)))) ||
+                (priority !== undefined && priority !== "low" && priority !== "medium" && priority !== "high")) {
+                throw new Error("Datos del issue inválidos.");
+            }
+            return executeCreateIssue({ title, description, labels, priority });
+        }
         default:
-            return `Error: Tool desconocida: ${name}.
-            Tools disponibles: list_files, read_file, search_code, search_docs, create_issue`;
+            throw new Error("Herramienta desconocida.");
     }
 }

@@ -1,121 +1,62 @@
-import * as fs from 'fs/promises';
-import * as path from 'path';
-import type { Chunk } from '../types.js';
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { isAllowedName, readWorkspaceText, resolveWorkspacePath } from "../security/workspace-files.js";
+import type { Chunk } from "../types.js";
 
-const MAX_CHUNK_SIZE = 2000;
+export const MAX_CHUNK_SIZE = 2000;
+const OVERLAP_SIZE = 200;
+const MAX_DOCUMENT_BYTES = 2_000_000;
 
 export function chunkMarkdown(content: string, filePath: string): Chunk[] {
-    const fileName = path.basename(filePath);
     const chunks: Chunk[] = [];
-
+    const source = path.basename(filePath);
     const sections = content.split(/(?=^## )/m);
-
-    let globalPosition = 0;
-
-    let lastParagraph = "";
 
     for (const section of sections) {
         if (!section.trim()) continue;
+        const heading = /^## [^\r\n]*/.exec(section)?.[0].trim() ?? "(Introducción)";
+        let start = 0;
+        let overlap = "";
 
-        const lines = section.split("\n");
-        const firstLine = lines[0] ?? "";
-        const isHeading = firstLine.startsWith("## ");
-        const heading = isHeading ? firstLine.trim() : "(Introducción)";
-
-        if (section.length <= MAX_CHUNK_SIZE) {
-            const chunkContent = lastParagraph ? `${lastParagraph}\n\n${section.trim}` : section.trim();
-            chunks.push({
-                id: `${fileName}-${globalPosition}`,
-                content: chunkContent,
-                metadata: {
-                    source: fileName,
-                    heading,
-                    position: globalPosition,
-                    charCount: chunkContent.length
-                }
-            });
-            const paragraphs = section.trim().split(/\n\n+/);
-            lastParagraph = paragraphs[paragraphs.length - 1] ?? "";
-
-            globalPosition++;
-            continue;
-        }
-
-        const paragraphs = section.split(/\n\n+/).filter(p => p.trim().length > 0);
-        let currentChunk = lastParagraph ? `${lastParagraph}\n\n` : "";
-        for (let i = 0; i < paragraphs.length; i++) {
-            const paragraph = paragraphs[i] ?? "";
-            if (currentChunk.length > 0 && currentChunk.length + paragraph.length > MAX_CHUNK_SIZE) {
-                const chunkContent = isHeading ? `${heading}\n\n${currentChunk.trim()}` : currentChunk.trim();
-                chunks.push({
-                    id: `${fileName}-${globalPosition}`,
-                    content: chunkContent,
-                    metadata: {
-                        source: fileName,
-                        heading,
-                        position: globalPosition,
-                        charCount: chunkContent.length
-                    }
-                });
-
-                const chunkParagraphs = currentChunk.trim().split(/\n\n+/);
-                lastParagraph = chunkParagraphs[chunkParagraphs.length - 1] ?? "";
-                currentChunk = `${lastParagraph}\n\n`;
-                globalPosition++;
+        while (start < section.length) {
+            const limit = MAX_CHUNK_SIZE - overlap.length;
+            let end = Math.min(start + limit, section.length);
+            if (end < section.length) {
+                const paragraphEnd = section.lastIndexOf("\n\n", end - 2) + 2;
+                if (paragraphEnd >= start + Math.floor(limit / 2)) end = paragraphEnd;
+                // Keep UTF-16 surrogate pairs together.
+                if (/[\uDC00-\uDFFF]/.test(section.charAt(end))) end--;
             }
-            currentChunk += paragraph + "\n\n";
-        }
-        if (currentChunk.trim().length > 0) {
-            const chunkContent = isHeading ? `${heading}\n\n${currentChunk.trim()}` : currentChunk.trim();
-            chunks.push({
-                id: `${fileName}-${globalPosition}`,
-                content: chunkContent,
-                metadata: {
-                    source: fileName,
-                    heading,
-                    position: globalPosition,
-                    charCount: chunkContent.length
-                }
-            });
 
-            const finalParagraphs = currentChunk.trim().split(/\n\n+/);
-            lastParagraph = finalParagraphs[finalParagraphs.length - 1] ?? "";
-            globalPosition++;
+            const freshText = section.slice(start, end);
+            const text = overlap + freshText;
+            const position = chunks.length;
+            if (freshText.trim()) {
+                chunks.push({
+                    id: `${filePath}-${position}`,
+                    content: text,
+                    metadata: { source, heading, position, charCount: text.length }
+                });
+            }
+
+            let overlapStart = Math.max(start, end - OVERLAP_SIZE);
+            if (/[\uDC00-\uDFFF]/.test(section.charAt(overlapStart))) overlapStart++;
+            overlap = section.slice(overlapStart, end);
+            start = end;
         }
     }
     return chunks;
-
 }
 
 export async function processDirectory(dirPath: string): Promise<Chunk[]> {
-    const allChunks: Chunk[] = [];
-    let entries;
-
-    try {
-        entries = await fs.readdir(dirPath, { withFileTypes: true });
-    } catch {
-        throw new Error("No se pudo leer el directorio");
+    const directory = await resolveWorkspacePath(dirPath);
+    const entries = await fs.readdir(directory, { withFileTypes: true });
+    const chunks: Chunk[] = [];
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!entry.isFile() || !isAllowedName(entry.name) || !entry.name.endsWith(".md")) continue;
+        const file = path.join(directory, entry.name);
+        const content = await readWorkspaceText(file, MAX_DOCUMENT_BYTES);
+        for (const chunk of chunkMarkdown(content, entry.name)) chunks.push(chunk);
     }
-
-    const markdownFiles = entries.filter(entry => entry.isFile() && entry.name.endsWith(".md")).sort((a, b) => a.name.localeCompare(b.name));
-
-    for (const file of markdownFiles) {
-        const fullPath = path.join(dirPath, file.name);
-
-        let content: string;
-
-        try {
-            content = await fs.readFile(fullPath, "utf-8");
-        } catch {
-            console.warn(`No se pudo leer ${file.name}`);
-            continue;
-        }
-
-        const chunks = chunkMarkdown(content, file.name);
-
-        allChunks.push(...chunks);
-        console.log(`Procesando ${file.name}... ${chunks.length} chunks generados`);
-    }
-    return allChunks;
+    return chunks;
 }
-

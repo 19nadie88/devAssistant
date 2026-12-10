@@ -1,4 +1,4 @@
-import * as fs from 'fs';
+import { readWorkspaceText } from "../security/workspace-files.js";
 import * as path from 'path';
 import { streamClaude } from '../llm/streaming.js';
 import { CODE_REVIEWER_PROMPT } from '../llm/prompts.js';
@@ -15,17 +15,12 @@ const MAX_CHARS = 20_000;
 async function reviewFile(filePath: string): Promise<void> {
     const absolutePath = path.resolve(filePath);
 
-    if (!fs.existsSync(absolutePath)) {
-        console.error("El archivo no ha sido encontrado: ", absolutePath);
-        process.exit(1);
-    }
-
     const fileExtension = path.extname(absolutePath).toLowerCase();
     if (!SUPPORTED_FILE_EXTENSIONS.has(fileExtension)) {
         console.warn(`Esta extensión "${fileExtension}" no se reconoce. Continuando de todos modos`);
     }
 
-    const content = fs.readFileSync(absolutePath, "utf-8");
+    const content = await readWorkspaceText(filePath, 50_000);
     const totalLines = content.split("\n").length;
     const fileName = path.basename(absolutePath);
 
@@ -75,8 +70,8 @@ if (!filePath) {
     process.exit(1);
 }
 
-reviewFile(filePath).catch((error: Error) => {
-    console.error("Error: ", error.message);
+reviewFile(filePath).catch(() => {
+    console.error("No se pudo completar la revisión del archivo.");
     process.exit(1);
 })
 

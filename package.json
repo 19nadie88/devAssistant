@@ -10,10 +10,10 @@
     "review": "tsx src/exercises/code-reviewer.ts",
     "ingest": "tsx src/rag/ingest.ts",
     "demo": "tsx src/agent/demo.ts",
-    "build": "tsc",
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest --watch"
+    "test": "vitest run --dir src",
+    "test:watch": "vitest --watch --dir src"
   },
   "keywords": [
     "ai",
@@ -25,7 +25,7 @@
   "author": "DevAssistant Curso IA",
   "license": "MIT",
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.80.0",
+    "@anthropic-ai/sdk": "^0.91.1",
     "better-sqlite3": "^13.2.0",
     "dotenv": "^17.3.1",
     "openai": "^6.32.0",

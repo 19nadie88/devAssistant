@@ -6,127 +6,154 @@ import { client } from "../llm/anthropic-client.js";
 import config from "../config.js";
 
 const MAX_TOOL_CALLS = 8;
+const MAX_LLM_CALLS = 10;
+
+type AuthorizeIssue = (title: string, description: string) => Promise<boolean>;
 
 export class DevAssistantAgent {
     private messages: Anthropic.Messages.MessageParam[] = [];
     private totalInputTokens: number = 0;
     private totalOutputTokens: number = 0;
+    private turnInProgress = false;
     private turns: number = 0;
     private toolCallsLastTurn: number = 0;
 
-    constructor(private readonly systemPrompt: string = AGENT_SYSTEM_PROMPT) { }
+    constructor(
+        private readonly systemPrompt: string = AGENT_SYSTEM_PROMPT,
+        private readonly authorizeIssue?: AuthorizeIssue,
+    ) { }
 
     async chat(userMessage: string, onChunk?: (fragment: string) => void): Promise<AgentResponse> {
+        if (this.turnInProgress) throw new Error("Ya hay un turno en curso.");
+        this.turnInProgress = true;
+        const historyLength = this.messages.length;
+
+        try {
+            return await this.runTurn(userMessage, onChunk);
+        } catch (error) {
+            this.messages.length = historyLength;
+            throw error;
+        } finally {
+            this.turnInProgress = false;
+        }
+    }
+
+    private async runTurn(userMessage: string, onChunk?: (fragment: string) => void): Promise<AgentResponse> {
         this.turns++;
-        this.toolCallsLastTurn++;
+        this.toolCallsLastTurn = 0;
+        let toolCallsThisTurn = 0;
+        let llmCallsThisTurn = 0;
         const toolsUsed: string[] = [];
+        let streamedText = "";
         let inputTokensThisTurn = 0;
         let outputTokensThisTurn = 0;
 
         this.messages.push({ role: "user", content: userMessage });
         console.log(`\nAgente procesando turno ${this.turns}...`);
         const sdkTools = ALL_TOOL_DEFINITIONS as Anthropic.Messages.Tool[];
-        while (this.toolCallsLastTurn < MAX_TOOL_CALLS) {
-            const response = await client.messages.create({
+        while (llmCallsThisTurn < MAX_LLM_CALLS) {
+            llmCallsThisTurn++;
+            const request = {
                 model: config.anthropicModel,
                 max_tokens: 4096,
                 system: this.systemPrompt,
                 tools: sdkTools,
-                messages: this.messages,
-            });
-            inputTokensThisTurn += response.usage.input_tokens;
-            outputTokensThisTurn += response.usage.output_tokens;
-            this.totalInputTokens += response.usage.input_tokens;
-            this.totalOutputTokens += response.usage.output_tokens;
-
-            if (response.stop_reason === 'end_turn') {
-                const finalText = response.content.filter((block): block is Anthropic.Messages.TextBlock => block.type === "text")
-                    .map((block) => block.text).join("\n");
-                if (onChunk) {
-                    const stream = await client.messages.stream({
-                        model: config.anthropicModel,
-                        max_tokens: 4096,
-                        system: this.systemPrompt,
-                        tools: sdkTools,
-                        messages: this.messages,
-                    });
-                    let streamedText = "";
-                    for await (const event of stream) {
-                        if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
-                            onChunk(event.delta.text);
-                            streamedText += event.delta.text;
+                messages: [...this.messages],
+            };
+            this.toolCallsLastTurn = toolCallsThisTurn;
+            let knownUsage: Anthropic.Messages.Usage | undefined;
+            let response: Anthropic.Messages.Message;
+            try {
+                response = onChunk
+                    ? await client.messages.stream(request).on("streamEvent", (event, snapshot) => {
+                        knownUsage = snapshot?.usage ?? knownUsage;
+                        let fragment = "";
+                        if (event.type === "content_block_start" && event.content_block.type === "text") {
+                            fragment = event.content_block.text;
+                        } else if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
+                            fragment = event.delta.text;
                         }
-                    }
-                    this.messages.push({
-                        role: "assistant",
-                        content: streamedText || finalText,
-                    });
-                    console.log("Respuesta final generada\n");
-                    return {
-                        text: streamedText || finalText,
-                        toolsUsed,
-                        inputTokens: inputTokensThisTurn,
-                        outputTokens: outputTokensThisTurn,
-                    }
-                } else {
-                    this.messages.push({
-                        role: "assistant",
-                        content: finalText,
-                    });
-                    console.log("Respuesta final generada\n");
-                    return {
-                        text: finalText,
-                        toolsUsed,
-                        inputTokens: inputTokensThisTurn,
-                        outputTokens: outputTokensThisTurn,
-                    }
+                        if (fragment) {
+                            streamedText += fragment;
+                            onChunk(fragment);
+                        }
+                    }).finalMessage()
+                    : await client.messages.create(request);
+                knownUsage = response.usage;
+            } finally {
+                if (knownUsage) {
+                    const input = knownUsage.input_tokens + (knownUsage.cache_creation_input_tokens ?? 0) +
+                        (knownUsage.cache_read_input_tokens ?? 0);
+                    inputTokensThisTurn += input;
+                    outputTokensThisTurn += knownUsage.output_tokens;
+                    this.totalInputTokens += input;
+                    this.totalOutputTokens += knownUsage.output_tokens;
                 }
             }
-            if (response.stop_reason === "tool_use") {
-                const toolUseBlocks = response.content.filter((block): block is Anthropic.Messages.ToolUseBlock => block.type === "tool_use");
-                if (this.toolCallsLastTurn + toolUseBlocks.length > MAX_TOOL_CALLS) {
-                    console.warn(
-                        `Límite de ${MAX_TOOL_CALLS} tool calls alcanzado en este turno`
-                    );
-                    const limitMessage =
-                        `He alcanzado el límite de ${MAX_TOOL_CALLS} llamadas a herramientas por turno. ` +
-                        `Para completar esta tarea, intenta dividirla en preguntas más específicas.`;
 
-                    this.messages.push({
-                        role: "assistant",
-                        content: limitMessage,
-                    });
-
-                    return {
-                        text: limitMessage,
-                        toolsUsed,
-                        inputTokens: inputTokensThisTurn,
-                        outputTokens: outputTokensThisTurn,
-                    };
-                }
+            const toolUseBlocks = response.content.filter((block): block is Anthropic.Messages.ToolUseBlock => block.type === "tool_use");
+            if (response.stop_reason === "end_turn" && response.content.length > 0 && toolUseBlocks.length === 0) {
+                this.toolCallsLastTurn = toolCallsThisTurn;
+                const finalText = response.content.filter((block): block is Anthropic.Messages.TextBlock => block.type === "text")
+                    .map((block) => block.text).join(onChunk ? "" : "\n");
+                this.messages.push({ role: "assistant", content: response.content });
+                console.log("Respuesta final generada\n");
+                return {
+                    text: onChunk ? streamedText : finalText,
+                    toolsUsed,
+                    inputTokens: inputTokensThisTurn,
+                    outputTokens: outputTokensThisTurn,
+                };
+            }
+            if (response.stop_reason === "tool_use" && toolUseBlocks.length > 0) {
                 this.messages.push({
                     role: "assistant",
                     content: response.content,
                 });
-                const results = await Promise.all(
-                    toolUseBlocks.map(async (block) => {
-                        this.toolCallsLastTurn++;
-                        const toolNum = this.toolCallsLastTurn;
-                        console.log(`Ejecutando tool: ${block.name} (${JSON.stringify(block.input)}) [${toolNum}/${MAX_TOOL_CALLS}]`);
+                const toolResultContent: Anthropic.Messages.ToolResultBlockParam[] = [];
+                for (const block of toolUseBlocks) {
+                    if (toolCallsThisTurn >= MAX_TOOL_CALLS) {
+                        toolResultContent.push({
+                            type: "tool_result",
+                            tool_use_id: block.id,
+                            content: "Maximum tool calls reached.",
+                            is_error: true,
+                        });
+                        continue;
+                    }
 
-                        const toolOutput = await executeAnyTool(block.name, block.input as Record<string, unknown>);
+                    try {
+                        if (!block.input || typeof block.input !== "object" || Array.isArray(block.input)) {
+                            throw new Error("La entrada de la herramienta debe ser un objeto.");
+                        }
+                        if (block.name === "create_issue") {
+                            const { title, description } = block.input as Record<string, unknown>;
+                            if (typeof title !== "string" || typeof description !== "string" ||
+                                !await this.authorizeIssue?.(title, description)) {
+                                throw new Error("El usuario no autorizó la creación del issue.");
+                            }
+                        }
 
-                        console.log(`Tool completada: ${block.name}`);
+                        toolCallsThisTurn++;
                         toolsUsed.push(block.name);
-                        return toolOutput;
-                    })
-                );
-
-                const toolResultContent: Anthropic.Messages.ToolResultBlockParam[] = toolUseBlocks.map((block, i) => ({
-                    type: "tool_result" as const,
-                    tool_use_id: block.id,
-                    content: results[i] ?? "Error: resultado vacío"
-                }));
+                        console.log(`Ejecutando tool: ${block.name} [${toolCallsThisTurn}/${MAX_TOOL_CALLS}]`);
+                        const toolOutput = await executeAnyTool(block.name, block.input as Record<string, unknown>);
+                        console.log(`Tool completada: ${block.name}`);
+                        toolResultContent.push({
+                            type: "tool_result",
+                            tool_use_id: block.id,
+                            content: toolOutput ?? "Error: resultado vacío",
+                            ...(toolOutput == null ? { is_error: true } : {}),
+                        });
+                    } catch (error) {
+                        toolResultContent.push({
+                            type: "tool_result",
+                            tool_use_id: block.id,
+                            content: error instanceof Error ? error.message : String(error),
+                            is_error: true,
+                        });
+                    }
+                }
                 this.messages.push({
                     role: "user",
                     content: toolResultContent
@@ -145,18 +172,19 @@ export class DevAssistantAgent {
                 content: unexpectedMessage
             });
 
+            if (onChunk && !unexpectedText) onChunk(unexpectedMessage);
+            this.toolCallsLastTurn = toolCallsThisTurn;
             return {
-                text: unexpectedMessage,
+                text: onChunk ? streamedText + (unexpectedText ? "" : unexpectedMessage) : unexpectedMessage,
                 toolsUsed,
                 inputTokens: inputTokensThisTurn,
                 outputTokens: outputTokensThisTurn
             };
         }
-        console.warn(
-            `Límite de ${MAX_TOOL_CALLS} tool calls alcanzado en este turno`
-        );
+        this.toolCallsLastTurn = toolCallsThisTurn;
+        console.warn(`Límite de ${MAX_LLM_CALLS} llamadas al modelo alcanzado en este turno`);
         const limitMessage =
-            `He alcanzado el límite de ${MAX_TOOL_CALLS} llamadas a herramientas por turno. ` +
+            `He alcanzado el límite de ${MAX_LLM_CALLS} llamadas al modelo por turno. ` +
             `Para completar esta tarea, intenta dividirla en preguntas más específicas.`;
 
         this.messages.push({
@@ -164,8 +192,9 @@ export class DevAssistantAgent {
             content: limitMessage,
         });
 
+        onChunk?.(limitMessage);
         return {
-            text: limitMessage,
+            text: streamedText + limitMessage,
             toolsUsed,
             inputTokens: inputTokensThisTurn,
             outputTokens: outputTokensThisTurn,
@@ -173,6 +202,7 @@ export class DevAssistantAgent {
     }
 
     clearHistory(): void {
+        if (this.turnInProgress) throw new Error("Ya hay un turno en curso.");
         this.messages = [];
         this.turns = 0;
         this.toolCallsLastTurn = 0;

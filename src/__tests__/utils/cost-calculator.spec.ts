@@ -18,3 +18,10 @@ test('cost-calculator returns cost usage', () => {
         formatted: '$0.0054'
     })
 })
+test('validates usage and handles prototype names as unknown models', () => {
+    expect(() => calculateCost({ model: 'claude-sonnet-4-6', inputTokens: -1, outputTokens: 0 })).toThrow();
+    expect(calculateCost({ model: 'constructor', inputTokens: 1, outputTokens: 0 })).toMatchObject({
+        totalCost: 0.000003,
+        formatted: '< $0.0001'
+    });
+});

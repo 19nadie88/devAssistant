@@ -17,7 +17,15 @@ interface SearchRow extends ChunkRow {
     distance: number;
 }
 
+export const EMBEDDING_DIMENSIONS = 1536;
+// Bound the squared L2 sum for two vectors so it fits in float32.
+const MAX_COORDINATE = Math.sqrt(3.4e38 / (4 * EMBEDDING_DIMENSIONS));
+
 function serializeEmbedding(embedding: number[]): Buffer {
+    if (embedding.length !== EMBEDDING_DIMENSIONS ||
+        Array.from(embedding).some(value => !Number.isFinite(value) || Math.abs(value) > MAX_COORDINATE)) {
+        throw new Error(`Se esperaba un embedding finito de ${EMBEDDING_DIMENSIONS} dimensiones con coordenadas seguras para L2.`);
+    }
     const float32 = new Float32Array(embedding);
     return Buffer.from(float32.buffer);
 }
@@ -30,12 +38,15 @@ export class VectorStore {
             fs.mkdirSync(dir, { recursive: true });
         }
         this.db = new Database(dbPath);
-        sqliteVec.load(this.db);
-
-        this.db.pragma("journal_mode = WAl");
-        this.db.pragma("synchronous = NORMAL");
-
-        this.createTables();
+        try {
+            sqliteVec.load(this.db);
+            this.db.pragma("journal_mode = WAL");
+            this.db.pragma("synchronous = NORMAL");
+            this.createTables();
+        } catch (error) {
+            this.db.close();
+            throw error;
+        }
     }
 
     private createTables(): void {
@@ -52,12 +63,31 @@ export class VectorStore {
         this.db.exec(`
             CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings USING vec0(
             chunk_id TEXT PARTITION KEY,
-            embeddings float[1536]
+            embeddings float[${EMBEDDING_DIMENSIONS}] distance_metric=L2
             )
         `);
     }
 
     insert(chunk: Chunk, embedding: number[]): void {
+        const vector = serializeEmbedding(embedding);
+        this.db.transaction(() => {
+            this.db.prepare("DELETE FROM chunk_embeddings WHERE chunk_id = ?").run(chunk.id);
+            this.writeChunk(chunk, vector);
+        })();
+    }
+
+    replaceAll(chunks: Chunk[], embeddings: number[][]): void {
+        if (chunks.length !== embeddings.length || new Set(chunks.map(chunk => chunk.id)).size !== chunks.length) {
+            throw new Error("Los chunks y embeddings deben corresponderse uno a uno.");
+        }
+        const vectors = embeddings.map(serializeEmbedding);
+        this.db.transaction(() => {
+            this.clear();
+            chunks.forEach((chunk, index) => this.writeChunk(chunk, vectors[index]!));
+        })();
+    }
+
+    private writeChunk(chunk: Chunk, embedding: Buffer): void {
         const insertChunk = this.db.prepare(`
             INSERT OR REPLACE INTO chunks
             (id,content,source,heading,position,char_count)
@@ -77,10 +107,11 @@ export class VectorStore {
             (chunk_id,embeddings)
             VALUES(?,?)
             `);
-        insertEmbedding.run(chunk.id, serializeEmbedding(embedding))
+        insertEmbedding.run(chunk.id, embedding)
     }
 
     search(queryEmbedding: number[], topk: number): SearchResult[] {
+        if (!Number.isInteger(topk) || topk < 1 || topk > 10) throw new Error("topK debe estar entre 1 y 10.");
         const stmt = this.db.prepare(`
             SELECT c.id, c.content, c.source, c.heading, c.position, c.char_count, e.distance
             FROM chunk_embeddings e
@@ -103,13 +134,14 @@ export class VectorStore {
                     charCount: row.char_count,
                 }
             },
-            score: 1 - row.distance / 2,
+            distance: row.distance,
         }))
     }
 
     clear(): void {
-        this.db.exec("DELETE FROM chunk_embeddings");
-        this.db.exec("DELETE FROM chunks");
+        this.db.transaction(() => {
+            this.db.exec("DELETE FROM chunk_embeddings; DELETE FROM chunks");
+        })();
     }
 
     get size(): number {
